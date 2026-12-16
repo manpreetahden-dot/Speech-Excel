@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ExcelVoice Pro</title>
+<meta name="claude:search" content="Excel taskpane add-in that edits spreadsheets from voice or text commands using safe JSON tool calls, with automatic snapshots and undo.">
+<script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js"></script>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+:root{--ink:#1c2a23;--green:#1f6f4a;--paper:#f6f7f3;--line:#d5dacd;--red:#b8392b;--soft:#e7efe6}
+*{box-sizing:border-box}html,body{height:100%;margin:0}
+body{font:13px/1.45 "Segoe UI",system-ui,sans-serif;color:var(--ink);background:var(--paper);display:flex;flex-direction:column}
+header{padding:10px 12px;border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:center;justify-content:space-between}
+h1{font-size:15px;margin:0;font-weight:650}
+button,select,input{font:inherit;color:inherit}
+.btn{border:1px solid var(--green);background:#fff;color:var(--green);padding:5px 9px;border-radius:3px;cursor:pointer}
+.btn:hover:not(:disabled){background:var(--soft)}.btn:disabled{opacity:.4;cursor:default}
+.btn.pri{background:var(--green);color:#fff}.btn.dng{border-color:var(--red);color:var(--red)}
+:focus-visible{outline:2px solid var(--green);outline-offset:1px}
+#log{flex:1;overflow:auto;padding:10px 12px;display:flex;flex-direction:column;gap:8px;
+ background-image:linear-gradient(var(--line) 1px,transparent 1px);background-size:100% 26px;background-attachment:local}
+.m{padding:6px 9px;max-width:92%;white-space:pre-wrap;word-wrap:break-word;background:#fff;border:1px solid var(--line)}
+.u{align-self:flex-end;background:var(--soft);border-color:var(--green)}
+.err{border-color:var(--red);color:var(--red)}.note{font-size:12px;color:#5b6b61}
+.card{border:2px solid var(--red);background:#fff;padding:8px}.card ul{margin:4px 0 8px 16px;padding:0}.card .row{display:flex;gap:6px}
+#bar{border-top:1px solid var(--line);padding:8px 12px;background:#fff}
+#bar .row{display:flex;gap:6px;align-items:stretch}
+#txt{flex:1;min-width:0;border:1px solid var(--line);padding:6px 8px;border-radius:3px}
+#mic{position:relative;width:40px;border:2px solid var(--green);background:#fff;border-radius:0;cursor:pointer;font-size:16px}
+#mic::after{content:"";position:absolute;right:-5px;bottom:-5px;width:7px;height:7px;background:var(--green);border:1px solid #fff}
+#mic.on{background:var(--red);border-color:var(--red);color:#fff}#mic.on::after{background:var(--red)}
+.sub{display:flex;justify-content:space-between;align-items:center;margin-top:6px;font-size:12px}
+details{border-top:1px solid var(--line);padding:6px 12px;background:#fff}summary{cursor:pointer;font-weight:600}
+details label{display:block;margin-top:6px;font-size:12px}details input,details select{width:100%;border:1px solid var(--line);padding:4px 6px;border-radius:3px;background:#fff}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style></head>
+<body>
+<header><h1>ExcelVoice Pro</h1><button class="btn" id="undo" disabled>↩️ Undo last AI edit</button></header>
+<div id="log" aria-live="polite"></div>
+<div id="bar">
+ <div class="row"><input id="txt" placeholder="Tell Excel what to do…" aria-label="Command"><button id="mic" aria-label="Start voice input" title="Voice input">🎙</button><button class="btn pri" id="send">Run</button></div>
+ <div class="sub"><span id="st" class="note">Ready</span><select id="lang" aria-label="Voice language"><option value="en-IN">English (India)</option><option value="en-US">English (US)</option><option value="hi-IN">हिन्दी</option></select></div>
+</div>
+<details><summary>Settings</summary>
+ <label>Provider<select id="prov"><option value="gemini">Google Gemini</option><option value="ollama">Local Ollama</option></select></label>
+ <label>Gemini API key<input id="key" type="password" autocomplete="off"></label>
+ <label>Gemini model<input id="model"></label>
+ <label>Ollama URL<input id="ourl"></label>
+ <label>Ollama model<input id="omodel"></label>
+ <div style="margin-top:8px;display:flex;gap:6px;align-items:center"><button class="btn" id="save">Save settings</button><button class="btn" id="test">Test API key</button><span id="tres" class="note"></span></div>
+</details>
+<script>
+const $=s=>document.querySelector(s);
+const S={provider:'gemini',key:'',model:'gemini-3.5-flash-lite',ollamaUrl:'http://localhost:11434/api/generate',ollamaModel:'llama3.1',lang:'en-IN'};
+try{Object.assign(S,JSON.parse(localStorage.getItem('xvp')||'{}'))}catch(e){}
+const persist=()=>{try{localStorage.setItem('xvp',JSON.stringify(S))}catch(e){}};
+const undo=[],mem=[];let busy=false;
+
+/* ---------- UI helpers ---------- */
+function msg(t,c=''){const d=document.createElement('div');d.className='m '+c;d.textContent=t;$('#log').append(d);d.scrollIntoView({block:'end'});return d}
+const status=t=>$('#st').textContent=t;
+const refreshUndo=()=>{$('#undo').disabled=!undo.length;$('#undo').textContent='↩️ Undo last AI edit'+(undo.length?` (${undo.length})`:'')};
+function confirmCard(lines){return new Promise(res=>{
+ const d=document.createElement('div');d.className='card';d.innerHTML='<b>Confirm before changing your data</b><ul></ul><div class="row"><button class="btn dng" data-y>Confirm</button><button class="btn" data-n>Cancel</button></div>';
+ lines.forEach(l=>{const li=document.createElement('li');li.textContent=l;d.querySelector('ul').append(li)});
+ const done=v=>{d.querySelectorAll('button').forEach(b=>b.disabled=true);res(v)};
+ d.querySelector('[data-y]').onclick=()=>done(true);d.querySelector('[data-n]').onclick=()=>done(false);
+ $('#log').append(d);d.scrollIntoView({block:'end'})})}
+
+/* ---------- Sheet profiler ---------- */
+const colL=i=>{let s='';i++;while(i>0){const m=(i-1)%26;s=String.fromCharCode(65+m)+s;i=Math.floor((i-1)/26)}return s};
+const colN=s=>[...s].reduce((n,c)=>n*26+c.charCodeAt(0)-64,0)-1;
+async function inspectSheetSmart(ctx){
+ const ws=ctx.workbook.worksheets.getActiveWorksheet(),ur=ws.getUsedRangeOrNullObject(true),sel=ctx.workbook.getSelectedRange();
+ ur.load('isNullObject,values,formulas,numberFormat,rowIndex,columnIndex,rowCount,columnCount');sel.load('address');ws.load('name');
+ await ctx.sync();
+ if(ur.isNullObject)return{empty:true,ws,selectedRange:sel.address};
+ const V=ur.values,F=ur.formulas,N=ur.numberFormat,nR=V.length,nC=V[0].length;
+ let h=0;for(let r=0;r<Math.min(15,nR);r++)if(V[r].filter(v=>typeof v==='string'&&v.trim()).length>=2){h=r;break}
+ let de=nR-1;while(de>h&&V[de].every(v=>v===''))de--;
+ const isTot=r=>{const first=V[r].find(v=>v!=='');const sums=F[r].filter(f=>/^=\s*(SUM|SUBTOTAL)\(/i.test(String(f))).length;
+  return(typeof first==='string'&&/^(grand\s+)?total/i.test(first.trim()))||sums>=2};
+ const hasTotal=de>h&&isTot(de),totalRel=hasTotal?de:-1;if(hasTotal)de--;
+ const ds=h+1,kind=c=>{const t={};for(let r=ds;r<=Math.min(de,ds+19);r++){const v=V[r][c],f=String(N[r][c]);if(v==='')continue;
+  const k=typeof v==='number'?(/[$€£¥₹]|currency|accounting/i.test(f)?'currency':/(d{1,4}[\/\-. ]m|m{1,4}[\/\-. ]d|y{2,4}|mmm)/i.test(f)?'date':'number'):'text';t[k]=(t[k]||0)+1}
+  return Object.keys(t).sort((a,b)=>t[b]-t[a])[0]||'text'};
+ const cols=[];for(let c=0;c<nC;c++){const hd=String(V[h][c]).trim();if(hd)cols.push({header:hd,rel:c,index:ur.columnIndex+c,letter:colL(ur.columnIndex+c),type:kind(c)})}
+ const find=(n,exact)=>{n=String(n).trim().toLowerCase();return cols.find(c=>c.header.toLowerCase()===n)||(exact?null:cols.find(c=>c.header.toLowerCase().includes(n)||(c.header.length>2&&n.includes(c.header.toLowerCase()))))||null};
+ const m=String(sel.address).split('!').pop().match(/([A-Z]+)(\d+)?(?::([A-Z]+)(\d+)?)?/),a=m?colN(m[1]):0,b=m&&m[3]?colN(m[3]):a;
+ return{ws,sheet:ws.name,V,F,N,r0:ur.rowIndex,c0:ur.columnIndex,nR,nC,h,ds,de,hasTotal,totalRel,cols,find,selectedRange:sel.address,
+  selectedColumns:cols.filter(c=>c.index>=Math.min(a,b)&&c.index<=Math.max(a,b)).map(c=>c.header)};
+}
+const profileText=i=>JSON.stringify({sheet:i.sheet,headerRow:i.r0+i.h+1,dataRows:`${i.r0+i.ds+1}-${i.r0+i.de+1}`,totalRow:i.hasTotal?i.r0+i.totalRel+1:null,
+ columns:i.cols.map(c=>({header:c.header,letter:c.letter,type:c.type})),selection:{address:i.selectedRange,columns:i.selectedColumns},
+ sample:i.V.slice(i.ds,i.ds+3).map(r=>Object.fromEntries(i.cols.map(c=>[c.header,r[c.rel]])))});
+
+/* ---------- Snapshot / undo ---------- */
+async function snapshot(ctx,i,label){
+ if(i.nR*i.nC>100000)throw new Error('Sheet is too large to snapshot (over 100,000 cells). Nothing was changed.');
+ const r=i.ws.getRangeByIndexes(i.r0,i.c0,i.nR,i.nC),cp=r.getCellProperties({format:{fill:{color:true},font:{bold:true,color:true}}});await ctx.sync();
+ const P=cp.value.map(row=>row.map(p=>{const f=p.format||{},o={format:{font:{}}};
+  if(typeof f.font.bold==='boolean')o.format.font.bold=f.font.bold;if(f.font.color)o.format.font.color=f.font.color;
+  if(f.fill&&f.fill.color&&f.fill.color.toUpperCase()!=='#FFFFFF')o.format.fill={color:f.fill.color};return o}));
+ undo.push({label,sheet:i.sheet,r0:i.r0,c0:i.c0,nR:i.nR,nC:i.nC,F:i.F,N:i.N,P});if(undo.length>15)undo.shift();refreshUndo();
+}
+async function undoLast(){
+ const s=undo.pop();if(!s)return;refreshUndo();
+ await Excel.run(async ctx=>{const ws=ctx.workbook.worksheets.getItem(s.sheet),cur=ws.getUsedRangeOrNullObject(true);cur.load('isNullObject');await ctx.sync();
+  if(!cur.isNullObject)cur.clear('All');
+  const r=ws.getRangeByIndexes(s.r0,s.c0,s.nR,s.nC);r.numberFormat=s.N;r.formulas=s.F;r.setCellProperties(s.P);await ctx.sync()});
+}
+
+/* ---------- Validator ---------- */
+const OPS=['>','<','>=','<=','==','contains'],HEX=/^#[0-9a-f]{6}$/i;
+const T={s:v=>typeof v==='string'&&v.trim(),n:v=>typeof v==='number'&&isFinite(v),b:v=>typeof v==='boolean',sn:v=>(typeof v==='string')||(typeof v==='number'&&isFinite(v)),
+ hex:v=>typeof v==='string'&&HEX.test(v),yes:v=>v===true,ops:v=>v&&typeof v==='object'&&Object.keys(v).length&&Object.values(v).every(x=>['SUM','AVERAGE','COUNT'].includes(x)),
+ f:v=>typeof v==='string'&&v.trim().startsWith('=')&&!/\b(CALL|REGISTER|WEBSERVICE|EXEC|SHELL)\b/i.test(v)};
+const en=a=>v=>a.includes(v);
+const SCHEMA={
+ insert_column:{r:{position:en(['left','right']),referenceHeader:T.s,newHeader:T.s},o:{defaultValue:T.sn}},
+ set_formula_column:{r:{header:T.s,formulaTemplate:T.f},o:{insertAfterHeader:T.s}},
+ highlight_rows:{r:{columnHeader:T.s,operator:en(OPS),value:T.sn,colorHex:T.hex},o:{}},
+ sort_data:{r:{columnHeader:T.s,ascending:T.b},o:{}},
+ add_summary_row:{r:{label:T.s,operations:T.ops},o:{}},
+ format_range:{r:{target:en(['headers','totals','column'])},o:{columnHeader:T.s,bold:T.b,bgColor:T.hex,numberFormat:T.s,autoFit:T.b}},
+ delete_or_clear:{r:{targetType:en(['rows','column']),conditionOrHeader:T.s,requiresConfirmation:T.yes},o:{}}};
+function validate(a){
+ const sc=SCHEMA[a&&a.tool];if(!sc)return`unknown tool "${a&&a.tool}"`;const p=a.params;if(!p||typeof p!=='object')return`${a.tool}: missing params`;
+ for(const k in sc.r)if(!sc.r[k](p[k]))return`${a.tool}: invalid or missing "${k}"`;
+ for(const k in p){if(!(k in sc.r)&&!(k in sc.o))return`${a.tool}: unexpected "${k}"`;if(k in sc.o&&p[k]!=null&&!sc.o[k](p[k]))return`${a.tool}: invalid "${k}"`}
+ if(a.tool==='format_range'&&p.target==='column'&&!p.columnHeader)return'format_range: "columnHeader" required for target "column"';return null}
+
+/* ---------- Tool library ---------- */
+const need=(i,h,ex)=>{const c=i.find(h,ex);if(!c)throw new Error(`Column "${h}" not found. Available: ${i.cols.map(c=>c.header).join(', ')}`);return c};
+const test=(v,op,x)=>{if(op==='contains')return String(v).toLowerCase().includes(String(x).toLowerCase());
+ if(op==='=')op='==';const a=Number(v),b=Number(x),num=v!==''&&x!==''&&!isNaN(a)&&!isNaN(b);let l=num?a:String(v).toLowerCase(),r=num?b:String(x).toLowerCase();
+ return{'>':l>r,'<':l<r,'>=':l>=r,'<=':l<=r,'==':l==r,'!=':l!=r}[op]};
+const blocks=rows=>{const o=[];rows.forEach(r=>{const l=o[o.length-1];l&&l[1]===r-1?l[1]=r:o.push([r,r])});return o};
+const grid=(r,c,v)=>Array.from({length:r},()=>Array(c).fill(v));
+function rowMatches(i,cond){const m=cond.match(/^\s*(.+?)\s*(>=|<=|!=|==|=|>|<|contains)\s*(.+?)\s*$/i),out=[];
+ const col=m&&i.find(m[1]);for(let r=i.ds;r<=i.de;r++){
+  const hit=col?test(i.V[r][col.rel],m[2].toLowerCase(),m[3].replace(/^["']|["']$/g,'')):i.V[r].some(v=>String(v).toLowerCase().includes(cond.trim().toLowerCase()));if(hit)out.push(r)}return out}
+const dataRows=i=>Math.max(0,i.de-i.ds+1);
+const TOOLS={
+ insert_column:{plan:()=>({}),async run(ctx,p,i){
+  const ref=need(i,p.referenceHeader);if(i.find(p.newHeader,true))throw new Error(`Column "${p.newHeader}" already exists`);
+  const at=p.position==='left'?ref.index:ref.index+1;i.ws.getRangeByIndexes(0,at,1,1).getEntireColumn().insert('Right');await ctx.sync();
+  const hr=i.r0+i.h,hd=i.ws.getRangeByIndexes(hr,at,1,1);hd.copyFrom(i.ws.getRangeByIndexes(hr,ref.index+(at<=ref.index?1:0),1,1),'Formats');hd.values=[[p.newHeader]];
+  if(p.defaultValue!==undefined&&dataRows(i))i.ws.getRangeByIndexes(i.r0+i.ds,at,dataRows(i),1).values=grid(dataRows(i),1,p.defaultValue);
+  await ctx.sync();return`Inserted "${p.newHeader}" ${p.position} of "${ref.header}".`}},
+ set_formula_column:{plan:(p,i)=>({chg:i.find(p.header,true)?dataRows(i):0}),async run(ctx,p,i){
+  let col=i.find(p.header,true);
+  if(!col){const after=p.insertAfterHeader?need(i,p.insertAfterHeader):null,at=after?after.index+1:i.c0+i.nC;
+   if(after)i.ws.getRangeByIndexes(0,at,1,1).getEntireColumn().insert('Right');
+   const hd=i.ws.getRangeByIndexes(i.r0+i.h,at,1,1);if(after){await ctx.sync();hd.copyFrom(i.ws.getRangeByIndexes(i.r0+i.h,after.index,1,1),'Formats')}
+   hd.values=[[p.header]];await ctx.sync();i=await inspectSheetSmart(ctx);col=need(i,p.header,true)}
+  const n=dataRows(i);if(!n)throw new Error('No data rows found');const f=[];
+  for(let r=i.ds;r<=i.de;r++){const row=i.r0+r+1;f.push([p.formulaTemplate.replace(/\{row\}/gi,row).replace(/\{([^}]+)\}/g,(m,h)=>need(i,h).letter+row)])}
+  i.ws.getRangeByIndexes(i.r0+i.ds,col.index,n,1).formulas=f;await ctx.sync();return`Filled "${p.header}" with formulas for ${n} rows.`}},
+ highlight_rows:{plan:()=>({}),async run(ctx,p,i){
+  const c=need(i,p.columnHeader),rows=[];for(let r=i.ds;r<=i.de;r++)if(test(i.V[r][c.rel],p.operator,p.value))rows.push(r);
+  blocks(rows).forEach(([a,b])=>i.ws.getRangeByIndexes(i.r0+a,i.c0,b-a+1,i.nC).format.fill.color=p.colorHex);await ctx.sync();
+  return`Highlighted ${rows.length} row(s) where ${c.header} ${p.operator} ${p.value}.`}},
+ sort_data:{plan:()=>({}),async run(ctx,p,i){
+  const c=need(i,p.columnHeader);if(dataRows(i)<2)throw new Error('Need at least 2 data rows to sort');
+  i.ws.getRangeByIndexes(i.r0+i.ds,i.c0,dataRows(i),i.nC).sort.apply([{key:c.rel,ascending:p.ascending}],false,false,'Rows');await ctx.sync();
+  return`Sorted by ${c.header} ${p.ascending?'ascending':'descending'} (header${i.hasTotal?' and total row':''} untouched).`}},
+ add_summary_row:{plan:(p,i)=>({chg:i.hasTotal?i.nC:0}),async run(ctx,p,i){
+  const row=i.hasTotal?i.totalRel:i.de+1,s=i.r0+i.ds+1,e=i.r0+i.de+1,vals=grid(1,i.nC,''),fm=grid(1,i.nC,'General');
+  const used=Object.keys(p.operations).map(h=>need(i,h));const lc=i.cols.find(c=>!used.includes(c))||i.cols[0];vals[0][lc.rel]=p.label;
+  for(const h in p.operations){const c=need(i,h);let op=p.operations[h];if(op==='COUNT'&&c.type==='text')op='COUNTA';
+   vals[0][c.rel]=`=${op}(${c.letter}${s}:${c.letter}${e})`;if(op!=='COUNT'&&op!=='COUNTA')fm[0][c.rel]=String(i.N[i.de][c.rel])||'General'}
+  const r=i.ws.getRangeByIndexes(i.r0+row,i.c0,1,i.nC);r.numberFormat=fm;r.formulas=vals;r.format.font.bold=true;r.format.borders.getItem('EdgeTop').style='Continuous';await ctx.sync();
+  return`${i.hasTotal?'Replaced':'Added'} summary row "${p.label}".`}},
+ format_range:{plan:()=>({}),async run(ctx,p,i){
+  let r,n,w;if(p.target==='headers'){n=1;w=i.nC;r=i.ws.getRangeByIndexes(i.r0+i.h,i.c0,1,w)}
+  else if(p.target==='totals'){if(!i.hasTotal)throw new Error('No total row detected');n=1;w=i.nC;r=i.ws.getRangeByIndexes(i.r0+i.totalRel,i.c0,1,w)}
+  else{const c=need(i,p.columnHeader);n=i.de-i.h+1;w=1;r=i.ws.getRangeByIndexes(i.r0+i.h,c.index,n,1)}
+  if(p.bold!==undefined)r.format.font.bold=p.bold;if(p.bgColor)r.format.fill.color=p.bgColor;
+  if(p.numberFormat){const nr=p.target==='column'?n-1:n;if(nr>0)(p.target==='column'?i.ws.getRangeByIndexes(i.r0+i.ds,i.ws?need(i,p.columnHeader).index:0,nr,1):r).numberFormat=grid(nr,w,p.numberFormat)}
+  if(p.autoFit)r.format.autofitColumns();await ctx.sync();return`Formatted ${p.target}.`}},
+ delete_or_clear:{plan(p,i){try{if(p.targetType==='column'){const c=i.find(p.conditionOrHeader);return c?{del:`Will delete column "${c.header}" (${c.letter}).`,chg:dataRows(i)}:{}}
+   const m=rowMatches(i,p.conditionOrHeader);return m.length?{del:`Will delete ${m.length} row(s) matching "${p.conditionOrHeader}".`,chg:m.length*i.nC}:{}}catch(e){return{}}},
+  async run(ctx,p,i){
+   if(p.targetType==='column'){const c=need(i,p.conditionOrHeader);i.ws.getRangeByIndexes(0,c.index,1,1).getEntireColumn().delete('Left');await ctx.sync();return`Deleted column "${c.header}".`}
+   const m=rowMatches(i,p.conditionOrHeader);blocks(m).reverse().forEach(([a,b])=>i.ws.getRangeByIndexes(i.r0+a,0,b-a+1,1).getEntireRow().delete('Up'));await ctx.sync();
+   return`Deleted ${m.length} row(s) matching "${p.conditionOrHeader}".`}}};
+
+async function execute(actions){
+ const errs=actions.map(validate).filter(Boolean);if(errs.length)throw new Error('Blocked by validator: '+errs.join('; '));
+ const out=[];
+ await Excel.run(async ctx=>{
+  let i=await inspectSheetSmart(ctx);if(i.empty)throw new Error('The active sheet is empty.');
+  const del=[];let chg=0;actions.forEach(a=>{const pl=TOOLS[a.tool].plan(a.params,i);if(pl.del)del.push(pl.del);chg+=pl.chg||0});
+  const cells=Math.max(1,dataRows(i)*i.nC);
+  if(del.length||chg/cells>.25){if(!await confirmCard(del.length?del:[`Will rewrite about ${Math.round(chg/cells*100)}% of existing data cells.`])){out.push('Cancelled. Nothing changed.');return}}
+  await snapshot(ctx,i,actions.map(a=>a.tool).join(', '));
+  try{for(const a of actions){i=await inspectSheetSmart(ctx);out.push(await TOOLS[a.tool].run(ctx,a.params,i))}}
+  catch(e){await undoLast();throw new Error(e.message+' All changes were rolled back.')}
+ });return out}
+
+/* ---------- LLM ---------- */
+const SYS=`You control an Excel sheet through a fixed tool library. Reply with ONE JSON object only: {"transcript":"<audio only: what the user said>","reply":"<one short sentence>","actions":[{"tool":"...","params":{...}}]}
+Tools (params):
+insert_column {position:"left"|"right",referenceHeader,newHeader,defaultValue?}
+set_formula_column {header,formulaTemplate (starts with "=", use {row} for the row number, or {Header Name} for that column's letter+row, e.g. "=E{row}*0.18"),insertAfterHeader?}
+highlight_rows {columnHeader,operator:">"|"<"|">="|"<="|"=="|"contains",value,colorHex:"#RRGGBB"}
+sort_data {columnHeader,ascending:boolean}
+add_summary_row {label,operations:{"<header>":"SUM"|"AVERAGE"|"COUNT"}}
+format_range {target:"headers"|"totals"|"column",columnHeader?,bold?,bgColor?,numberFormat?,autoFit?}
+delete_or_clear {targetType:"rows"|"column",conditionOrHeader (e.g. "Status == Cancelled" or a header),requiresConfirmation:true}
+Rules: use header names exactly as listed in the sheet profile; never invent columns; resolve "this/these/selected" using selection.columns; resolve follow-ups using the recent history; if the request is unclear or impossible, return actions:[] and ask in reply. Never output code or markdown.`;
+function parseJSON(t){t=String(t).replace(/```json|```/g,'').trim();try{return JSON.parse(t)}catch(e){const a=t.indexOf('{'),b=t.lastIndexOf('}');if(a>=0&&b>a)return JSON.parse(t.slice(a,b+1));throw new Error('The model did not return valid JSON.')}}
+async function askLLM(profile,text,audio){
+ const hist=mem.map(m=>`User: ${m.u}\nActions run: ${m.a}`).join('\n');
+ const prompt=`Sheet profile:\n${profile}\n\nRecent history:\n${hist||'(none)'}\n\nUser command: ${text||'(spoken in the attached audio; transcribe it)'}`;
+ if(S.provider==='ollama'){if(audio)throw new Error('Voice recording fallback needs Gemini. Switch provider or type the command.');
+  const r=await fetch(S.ollamaUrl,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model:S.ollamaModel,system:SYS,prompt,stream:false,format:'json',options:{temperature:.1}})});
+  if(!r.ok)throw new Error('Ollama error '+r.status);return parseJSON((await r.json()).response)}
+ if(!S.key)throw new Error('Add your Gemini API key in Settings first.');
+ const parts=[{text:prompt}];if(audio)parts.push({inline_data:{mime_type:'audio/wav',data:audio}});
+ const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(S.model)}:generateContent`,{method:'POST',
+  headers:{'Content-Type':'application/json','x-goog-api-key':S.key},body:JSON.stringify({systemInstruction:{parts:[{text:SYS}]},contents:[{role:'user',parts}],generationConfig:{responseMimeType:'application/json',temperature:.1}})});
+ const j=await r.json();if(!r.ok)throw new Error((j.error&&j.error.message)||'Gemini error '+r.status);
+ return parseJSON(j.candidates[0].content.parts.map(p=>p.text||'').join(''))}
+
+async function handle(text,audio){
+ if(busy)return;busy=true;const bub=msg(text||'🎙 Voice command','u');status('Reading sheet…');
+ try{
+  const profile=await Excel.run(async ctx=>{const i=await inspectSheetSmart(ctx);if(i.empty)throw new Error('The active sheet is empty.');return profileText(i)});
+  status('Thinking…');const res=await askLLM(profile,text,audio);
+  if(audio&&res.transcript){bub.textContent='🎙 '+res.transcript;text=res.transcript}
+  const acts=Array.isArray(res.actions)?res.actions:[];
+  if(!acts.length){msg(res.reply||'I need more detail to do that.');return}
+  status('Running…');const out=await execute(acts);msg(out.join('\n'));
+  if(!out[0].startsWith('Cancelled')){mem.push({u:text||'(voice)',a:JSON.stringify(acts)});if(mem.length>5)mem.shift()}
+ }catch(e){msg(e.message||String(e),'err')}
+ finally{busy=false;status('Ready')}}
+
+/* ---------- Voice ---------- */
+const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+let rec,mr,stream,useRec=!SR,live=false,finalText='';
+const setMic=on=>{live=on;$('#mic').classList.toggle('on',on);$('#mic').setAttribute('aria-label',on?'Stop voice input':'Start voice input')};
+function startSR(){finalText='';rec=new SR();rec.lang=S.lang;rec.interimResults=true;
+ rec.onstart=()=>{setMic(true);status('Listening…')};
+ rec.onresult=e=>{let t='';for(let k=0;k<e.results.length;k++)t+=e.results[k][0].transcript;$('#txt').value=t;if(e.results[e.results.length-1].isFinal)finalText=t};
+ rec.onerror=e=>{if(e.error==='not-allowed'||e.error==='service-not-allowed'){useRec=true;rec.onend=null;setMic(false);msg('Browser speech recognition is blocked here. Switched to recording mode.','note');startRecorder()}
+  else if(e.error!=='no-speech'&&e.error!=='aborted')msg('Voice error: '+e.error,'err')};
+ rec.onend=()=>{setMic(false);status('Ready');if(finalText){$('#txt').value='';handle(finalText)}};
+ try{rec.start()}catch(e){msg(e.message,'err')}}
+async function startRecorder(){
+ try{stream=await navigator.mediaDevices.getUserMedia({audio:true})}catch(e){msg('Microphone access was denied. Allow it in your browser or Excel settings, or type your command.','err');return}
+ const ch=[];mr=new MediaRecorder(stream);mr.ondataavailable=e=>ch.push(e.data);
+ mr.onstop=async()=>{stream.getTracks().forEach(t=>t.stop());setMic(false);status('Processing audio…');
+  try{handle('',await toWav(new Blob(ch)))}catch(e){msg('Could not process audio: '+e.message,'err')}};
+ mr.start();setMic(true);status('Recording… tap to stop');setTimeout(()=>mr&&mr.state==='recording'&&mr.stop(),30000)}
+async function toWav(blob){
+ const buf=await new (window.AudioContext||window.webkitAudioContext)().decodeAudioData(await blob.arrayBuffer());
+ const off=new OfflineAudioContext(1,Math.max(1,Math.ceil(buf.duration*16000)),16000),src=off.createBufferSource();src.buffer=buf;src.connect(off.destination);src.start();
+ const d=(await off.startRendering()).getChannelData(0),v=new DataView(new ArrayBuffer(44+d.length*2)),w=(o,s)=>[...s].forEach((c,k)=>v.setUint8(o+k,c.charCodeAt(0)));
+ w(0,'RIFF');v.setUint32(4,36+d.length*2,true);w(8,'WAVEfmt ');v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,1,true);v.setUint32(24,16000,true);v.setUint32(28,32000,true);v.setUint16(32,2,true);v.setUint16(34,16,true);w(36,'data');v.setUint32(40,d.length*2,true);
+ d.forEach((s,k)=>v.setInt16(44+k*2,Math.max(-1,Math.min(1,s))*0x7fff,true));
+ let bin='';const u=new Uint8Array(v.buffer);for(let k=0;k<u.length;k+=8192)bin+=String.fromCharCode.apply(null,u.subarray(k,k+8192));return btoa(bin)}
+$('#mic').onclick=()=>{if(live){useRec?(mr&&mr.state==='recording'&&mr.stop()):rec.stop();return}useRec?startRecorder():startSR()};
+
+/* ---------- Wiring ---------- */
+const send=()=>{const t=$('#txt').value.trim();if(t){$('#txt').value='';handle(t)}};
+$('#send').onclick=send;$('#txt').onkeydown=e=>{if(e.key==='Enter')send()};
+$('#undo').onclick=async()=>{try{await undoLast();msg('Restored the sheet to before the last AI edit.','note')}catch(e){msg('Undo failed: '+e.message,'err')}};
+$('#lang').onchange=e=>{S.lang=e.target.value;persist()};
+const fill=()=>{$('#prov').value=S.provider;$('#key').value=S.key;$('#model').value=S.model;$('#ourl').value=S.ollamaUrl;$('#omodel').value=S.ollamaModel;$('#lang').value=S.lang};
+const grab=()=>{S.provider=$('#prov').value;S.key=$('#key').value.trim();S.model=$('#model').value.trim()||'gemini-3.5-flash-lite';S.ollamaUrl=$('#ourl').value.trim();S.ollamaModel=$('#omodel').value.trim();persist()};
+$('#save').onclick=()=>{grab();$('#tres').textContent='Saved'};
+$('#test').onclick=async()=>{grab();$('#tres').textContent='Testing…';
+ try{const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(S.model)}`,{headers:{'x-goog-api-key':S.key}});const j=await r.json();
+  $('#tres').textContent=r.ok?'✓ Key works with '+S.model:'✗ '+((j.error&&j.error.message)||r.status)}catch(e){$('#tres').textContent='✗ '+e.message}};
+fill();refreshUndo();
+Office.onReady(info=>{if(info.host!==Office.HostType.Excel)msg('Open this add-in inside Microsoft Excel.','err');
+ else msg('Try: "add a GST column at 18% after Amount" or "highlight rows where Status contains Overdue". Every edit is snapshotted so you can undo it.','note')});
+</script></body></html>
